@@ -40,8 +40,16 @@ namespace tsorcMusic
 
         public override string Name => "tsorcMusic";
 
+        public override void Unload()
+        {
+            RegisteredTracks.Clear();
+            tsorcMusicScene.ClearCaches();
+            instance = null;
+        }
+
         public override void PostSetupContent()
         {           
+            RegisteredTracks.Clear();
             Type menuLoaderType = typeof(MenuLoader);
             FieldInfo menuListInfo = menuLoaderType.GetField("menus", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Static);
 
@@ -195,12 +203,88 @@ namespace tsorcMusic
             return cachedSelection;
         }
 
+        private static Mod cachedRevampMod;
+        private static readonly Dictionary<string, int> cachedNpcTypes = new Dictionary<string, int>(StringComparer.Ordinal);
+        private static readonly Dictionary<string, bool> cachedInvaderTypes = new Dictionary<string, bool>(StringComparer.Ordinal);
+        private static readonly Dictionary<string, bool> cachedDemonTypes = new Dictionary<string, bool>(StringComparer.Ordinal);
+        private static readonly HashSet<string> excludedInvaderPuppetNames = new HashSet<string>(StringComparer.Ordinal)
+        {
+            "CrystalKnight",
+            "DarkrootSentry",
+            "GhostOfTheForgottenWarrior",
+            "GhostOfTheForgottenKnight",
+            "GhostOfTheDarkmoonKnight",
+            "ArtoriasPhantom"
+        };
+        private static readonly string[] DemonFamilyNpcNames =
+        {
+            "OolacileDemon",
+            "DefiledDemon",
+            "AncientDemon",
+            "AncientOolacileDemon",
+            "AncientDemonOfTheAbyss"
+        };
+        private static readonly string[] GrandOccultistNpcNames =
+        {
+            "GrandOccultist",
+            "AbysmalOolacileSorcerer",
+            "AbysmalOolacileSorcererOriginal"
+        };
+        private static readonly string[] AttraidiesPhase1To3NpcNames =
+        {
+            "DarkShogunMask",
+            "DarkDragonMask",
+            "Okiku",
+            "BrokenOkiku",
+            "OldDarkShogunMask",
+            "OldDarkDragonMask",
+            "OldOkiku",
+            "OldBrokenOkiku"
+        };
+        private static readonly string[] AttraidiesPhase4NpcNames =
+        {
+            "AttraidiesMimic",
+            "Attraidies",
+            "OldAttraidies"
+        };
+
+        internal static void ClearCaches()
+        {
+            cachedRevampMod = null;
+            cachedNpcTypes.Clear();
+            cachedInvaderTypes.Clear();
+            cachedDemonTypes.Clear();
+        }
+
+        private static void EnsureNpcCache(Mod tsorcRevamp)
+        {
+            if (!ReferenceEquals(cachedRevampMod, tsorcRevamp))
+            {
+                cachedRevampMod = tsorcRevamp;
+                cachedNpcTypes.Clear();
+                cachedInvaderTypes.Clear();
+                cachedDemonTypes.Clear();
+            }
+        }
+
+        private static bool TryCallBool(Mod mod, string message)
+        {
+            try
+            {
+                return mod.Call(message) is bool value && value;
+            }
+            catch
+            {
+                return false;
+            }
+        }
+
         public override bool IsSceneEffectActive(Player player)
         {
             if (ModLoader.TryGetMod("tsorcRevamp", out Mod revamp))
             {
-                bool remixWorld = revamp.Call("IsRemixWorld") is bool remix && remix;
-                bool revampOverride = revamp.Call("HasActiveMusicOverride") is bool active && active;
+                bool remixWorld = TryCallBool(revamp, "IsRemixWorld");
+                bool revampOverride = TryCallBool(revamp, "HasActiveMusicOverride");
 
                 // The remix pack owns remix worlds when present. Registered revamp encounters
                 // are selected by tsorcRevamp so its registry always has precedence.
@@ -212,13 +296,30 @@ namespace tsorcMusic
 
             return true;
         }
-        
-        private static bool AnyTsorcRevampInvader()
+
+        private static bool TryGetTsorcNpcType(Mod tsorcRevamp, string internalName, out int npcType)
         {
-            for (int i = 0; i < Main.maxNPCs; i++)
+            EnsureNpcCache(tsorcRevamp);
+
+            if (!cachedNpcTypes.TryGetValue(internalName, out npcType))
             {
-                NPC npc = Main.npc[i];
-                if (npc.active && npc.ModNPC != null && IsTsorcRevampInvaderType(npc.ModNPC.GetType()))
+                npcType = tsorcRevamp.TryFind<ModNPC>(internalName, out ModNPC npc) ? npc.Type : -1;
+                cachedNpcTypes[internalName] = npcType;
+            }
+
+            return npcType >= 0;
+        }
+
+        private static bool IsTsorcNpcActive(Mod tsorcRevamp, string internalName)
+        {
+            return TryGetTsorcNpcType(tsorcRevamp, internalName, out int npcType) && NPC.AnyNPCs(npcType);
+        }
+
+        private static bool IsAnyTsorcNpcActive(Mod tsorcRevamp, string[] internalNames)
+        {
+            for (int i = 0; i < internalNames.Length; i++)
+            {
+                if (IsTsorcNpcActive(tsorcRevamp, internalNames[i]))
                 {
                     return true;
                 }
@@ -227,21 +328,108 @@ namespace tsorcMusic
             return false;
         }
 
-        private static bool IsTsorcNpcActive(Mod tsorcRevamp, string internalName)
+        private static bool IsTsorcBossNpcActive(Mod tsorcRevamp, string internalName)
         {
-            return tsorcRevamp.TryFind<ModNPC>(internalName, out ModNPC npc) && NPC.AnyNPCs(npc.Type);
+            if (!TryGetTsorcNpcType(tsorcRevamp, internalName, out int npcType))
+            {
+                return false;
+            }
+
+            for (int i = 0; i < Main.maxNPCs; i++)
+            {
+                NPC npc = Main.npc[i];
+                if (npc.active && npc.type == npcType && npc.boss)
+                {
+                    return true;
+                }
+            }
+
+            return false;
         }
 
-        private static bool IsTsorcRevampInvaderType(Type type)
+        private static bool InheritsFromTypeName(Type type, string baseTypeFullName)
         {
             while (type != null)
             {
-                if (type.FullName == "tsorcRevamp.NPCs.Invaders.InvaderNPC")
+                if (type.FullName == baseTypeFullName)
                 {
                     return true;
                 }
 
                 type = type.BaseType;
+            }
+
+            return false;
+        }
+
+        private static bool AnyTsorcRevampInvader(Mod tsorcRevamp)
+        {
+            EnsureNpcCache(tsorcRevamp);
+
+            for (int i = 0; i < Main.maxNPCs; i++)
+            {
+                NPC npc = Main.npc[i];
+                if (!npc.active || npc.ModNPC == null || npc.ModNPC.Mod != tsorcRevamp)
+                {
+                    continue;
+                }
+
+                Type npcType = npc.ModNPC.GetType();
+                string fullName = npcType.FullName ?? npc.ModNPC.Name;
+                if (!cachedInvaderTypes.TryGetValue(fullName, out bool isLegacyInvader))
+                {
+                    isLegacyInvader = InheritsFromTypeName(npcType, "tsorcRevamp.NPCs.Invaders.InvaderNPC");
+                    cachedInvaderTypes[fullName] = isLegacyInvader;
+                }
+
+                if (isLegacyInvader)
+                {
+                    return true;
+                }
+
+                if (npc.boss && !excludedInvaderPuppetNames.Contains(npc.ModNPC.Name))
+                {
+                    string puppetKey = "puppet:" + fullName;
+                    if (!cachedInvaderTypes.TryGetValue(puppetKey, out bool isPuppet))
+                    {
+                        isPuppet = InheritsFromTypeName(npcType, "tsorcRevamp.NPCs.Invaders.PuppetNPC");
+                        cachedInvaderTypes[puppetKey] = isPuppet;
+                    }
+
+                    if (isPuppet)
+                    {
+                        return true;
+                    }
+                }
+            }
+
+            return false;
+        }
+
+        private static bool AnyTsorcRevampDemon(Mod tsorcRevamp)
+        {
+            EnsureNpcCache(tsorcRevamp);
+
+            for (int i = 0; i < Main.maxNPCs; i++)
+            {
+                NPC npc = Main.npc[i];
+                if (!npc.active || npc.ModNPC == null || npc.ModNPC.Mod != tsorcRevamp)
+                {
+                    continue;
+                }
+
+                Type npcType = npc.ModNPC.GetType();
+                string fullName = npcType.FullName ?? npc.ModNPC.Name;
+                if (!cachedDemonTypes.TryGetValue(fullName, out bool isDemon))
+                {
+                    isDemon = InheritsFromTypeName(npcType, "tsorcRevamp.NPCs.Bosses.Demons.DemonBase");
+                    cachedDemonTypes[fullName] = isDemon;
+                }
+
+                if (isDemon)
+                {
+                    return true;
+                }
             }
 
             return false;
@@ -1028,15 +1216,15 @@ namespace tsorcMusic
                     ModLoader.TryGetMod("tsorcRevamp", out tsorcRevamp);
                     if (tsorcRevamp != null)
                     {
-                        // Red Cloud Invaders: default track for any active InvaderNPC subclass, with specific invaders overriding below.
-                        if (AnyTsorcRevampInvader())
+                        // Red Cloud Invaders: default track for any active invader/boss-puppet subclass, with specific invaders overriding below.
+                        if (AnyTsorcRevampInvader(tsorcRevamp))
                         {
                             Music = MusicLoader.GetMusicSlot(tsorcMusic.instance, "Sounds/Music/SlugBattle");
                             Priority = SceneEffectPriority.BossMedium;
                         }
 
-                        // Abyssal Ninja
-                        if (IsTsorcNpcActive(tsorcRevamp, "AbyssalNinja"))
+                        // Abyssal Ninja (also checks legacy internal name)
+                        if (IsTsorcNpcActive(tsorcRevamp, "AbyssalNinja") || IsTsorcNpcActive(tsorcRevamp, "AbyssalNinjaInvader"))
                         {
                             Music = MusicLoader.GetMusicSlot(tsorcMusic.instance, "Sounds/Music/Boss24");
                             Priority = SceneEffectPriority.BossMedium;
@@ -1062,7 +1250,21 @@ namespace tsorcMusic
                         {
                             Music = MusicLoader.GetMusicSlot(tsorcMusic.instance, "Sounds/Music/Boss11");
                             Priority = SceneEffectPriority.BossMedium;
-                        }  
+                        }
+
+                        // Gravelord Nito
+                        if (IsTsorcNpcActive(tsorcRevamp, "GravelordNito"))
+                        {
+                            Music = MusicLoader.GetMusicSlot(tsorcMusic.instance, "Sounds/Music/Sandstorm");
+                            Priority = SceneEffectPriority.BossHigh;
+                        }
+
+                        // Vessel of Souls
+                        if (IsTsorcNpcActive(tsorcRevamp, "VesselOfSouls"))
+                        {
+                            Music = MusicLoader.GetMusicSlot(tsorcMusic.instance, "Sounds/Music/Boss15");
+                            Priority = SceneEffectPriority.BossMedium;
+                        }
                         
                         // Red Knight 
                         if (IsTsorcNpcActive(tsorcRevamp, "RedKnight"))
@@ -1092,6 +1294,34 @@ namespace tsorcMusic
                             Priority = SceneEffectPriority.BossMedium;
                         }
 
+                        // Mirror Invader
+                        if (IsTsorcNpcActive(tsorcRevamp, "MirrorInvader"))
+                        {
+                            Music = MusicLoader.GetMusicSlot(tsorcMusic.instance, "Sounds/Music/Boss19");
+                            Priority = SceneEffectPriority.BossMedium;
+                        }
+
+                        // Blaidd
+                        if (IsTsorcNpcActive(tsorcRevamp, "Blaidd"))
+                        {
+                            Music = MusicLoader.GetMusicSlot(tsorcMusic.instance, "Sounds/Music/Boss4");
+                            Priority = SceneEffectPriority.BossMedium;
+                        }
+
+                        // Gigas
+                        if (IsTsorcNpcActive(tsorcRevamp, "Gigas"))
+                        {
+                            Music = MusicLoader.GetMusicSlot(tsorcMusic.instance, "Sounds/Music/GoblinInvasion");
+                            Priority = SceneEffectPriority.BossLow;
+                        }
+
+                        // Ice Gigas
+                        if (IsTsorcNpcActive(tsorcRevamp, "IceGigas"))
+                        {
+                            Music = MusicLoader.GetMusicSlot(tsorcMusic.instance, "Sounds/Music/Boss12");
+                            Priority = SceneEffectPriority.BossMedium;
+                        }
+
                         // Lothric Black Knight
                         if (IsTsorcNpcActive(tsorcRevamp, "LothricBlackKnight"))
                         {
@@ -1099,8 +1329,8 @@ namespace tsorcMusic
                             Priority = SceneEffectPriority.BossMedium;
                         }
 
-                        // Ancient Demons
-                        if (IsTsorcNpcActive(tsorcRevamp, "AncientOolacileDemon") || IsTsorcNpcActive(tsorcRevamp, "AncientDemonOfTheAbyss") || IsTsorcNpcActive(tsorcRevamp, "AncientDemon"))
+                        // Demon Family (matches DemonBase subclasses plus current and legacy names)
+                        if (AnyTsorcRevampDemon(tsorcRevamp) || IsAnyTsorcNpcActive(tsorcRevamp, DemonFamilyNpcNames))
                         {
                             Music = MusicLoader.GetMusicSlot(tsorcMusic.instance, "Sounds/Music/Boss15");
                             Priority = SceneEffectPriority.BossMedium;
@@ -1110,6 +1340,20 @@ namespace tsorcMusic
                         if (IsTsorcNpcActive(tsorcRevamp, "HeroofLumelia"))
                         {
                             Music = MusicLoader.GetMusicSlot(tsorcMusic.instance, "Sounds/Music/Boss2");
+                            Priority = SceneEffectPriority.BossMedium;
+                        }
+
+                        // Owl Father
+                        if (IsTsorcNpcActive(tsorcRevamp, "OwlFather"))
+                        {
+                            Music = MusicLoader.GetMusicSlot(tsorcMusic.instance, "Sounds/Music/Boss19");
+                            Priority = SceneEffectPriority.BossMedium;
+                        }
+
+                        // Dread Wraith
+                        if (IsTsorcNpcActive(tsorcRevamp, "DreadWraith"))
+                        {
+                            Music = MusicLoader.GetMusicSlot(tsorcMusic.instance, "Sounds/Music/Boss17");
                             Priority = SceneEffectPriority.BossMedium;
                         }
 
@@ -1227,8 +1471,8 @@ namespace tsorcMusic
                             Priority = SceneEffectPriority.BossMedium;
                         }
 
-                        // Death
-                        if (IsTsorcNpcActive(tsorcRevamp, "Death"))
+                        // Death and True Death
+                        if (IsTsorcNpcActive(tsorcRevamp, "Death") || IsTsorcNpcActive(tsorcRevamp, "TrueDeath"))
                         {
                             Music = MusicLoader.GetMusicSlot(tsorcMusic.instance, "Sounds/Music/Boss13");
                             Priority = SceneEffectPriority.BossMedium;
@@ -1241,8 +1485,8 @@ namespace tsorcMusic
                             Priority = SceneEffectPriority.BossMedium;
                         }
 
-                        // Hellkite Dragon
-                        if (IsTsorcNpcActive(tsorcRevamp, "HellkiteDragonHead"))
+                        // Hellkite Dragon and boss Hellkite Drake (skip wild Primordial drakes whose boss flag is false)
+                        if (IsTsorcNpcActive(tsorcRevamp, "HellkiteDragonHead") || IsTsorcBossNpcActive(tsorcRevamp, "HellkiteDrake"))
                         {
                             Music = MusicLoader.GetMusicSlot(tsorcMusic.instance, "Sounds/Music/God-DevouringSerpent");
                             Priority = SceneEffectPriority.BossMedium;
@@ -1255,8 +1499,8 @@ namespace tsorcMusic
                             Priority = SceneEffectPriority.BossMedium;
                         }
 
-                        // Abysmal Oolacile Sorcerer
-                        if (IsTsorcNpcActive(tsorcRevamp, "AbysmalOolacileSorcerer"))
+                        // Grand Occultist (formerly Abysmal Oolacile Sorcerer)
+                        if (IsAnyTsorcNpcActive(tsorcRevamp, GrandOccultistNpcNames))
                         {
                             Music = MusicLoader.GetMusicSlot(tsorcMusic.instance, "Sounds/Music/Boss14");
                             Priority = SceneEffectPriority.BossMedium;
@@ -1269,33 +1513,20 @@ namespace tsorcMusic
                             Priority = SceneEffectPriority.BossMedium;
                         }
 
-                        // Attraidies phases
-                        if (IsTsorcNpcActive(tsorcRevamp, "DarkShogunMask")) //phase 1
-                        {
-                            Music = MusicLoader.GetMusicSlot(tsorcMusic.instance, "Sounds/Music/Boss5");
-                            Priority = SceneEffectPriority.BossHigh;
-                        }
-                        else if (IsTsorcNpcActive(tsorcRevamp, "DarkDragonMask")) //phase 2
-                        {
-                            Music = MusicLoader.GetMusicSlot(tsorcMusic.instance, "Sounds/Music/Boss5");
-                            Priority = SceneEffectPriority.BossMedium;
-                        }
-                        else if (IsTsorcNpcActive(tsorcRevamp, "Okiku")) //phase 3a
-                        {
-                            Music = MusicLoader.GetMusicSlot(tsorcMusic.instance, "Sounds/Music/Boss5");
-                            Priority = SceneEffectPriority.BossMedium;
-                        }
-                        else if (IsTsorcNpcActive(tsorcRevamp, "BrokenOkiku")) //phase 3b
-                        {
-                            Music = MusicLoader.GetMusicSlot(tsorcMusic.instance, "Sounds/Music/Boss5");
-                            Priority = SceneEffectPriority.BossMedium;
-                        }
-                        if (IsTsorcNpcActive(tsorcRevamp, "AttraidiesMimic")) //phase 4a
+                        // Prime Gwyn
+                        if (IsTsorcNpcActive(tsorcRevamp, "PrimeGwyn"))
                         {
                             Music = MusicLoader.GetMusicSlot(tsorcMusic.instance, "Sounds/Music/Boss8");
                             Priority = SceneEffectPriority.BossMedium;
                         }
-                        else if (IsTsorcNpcActive(tsorcRevamp, "Attraidies")) //phase 4b
+
+                        // Attraidies phases (current and legacy Old* variants)
+                        if (IsAnyTsorcNpcActive(tsorcRevamp, AttraidiesPhase1To3NpcNames))
+                        {
+                            Music = MusicLoader.GetMusicSlot(tsorcMusic.instance, "Sounds/Music/Boss5");
+                            Priority = SceneEffectPriority.BossHigh;
+                        }
+                        if (IsAnyTsorcNpcActive(tsorcRevamp, AttraidiesPhase4NpcNames))
                         {
                             Music = MusicLoader.GetMusicSlot(tsorcMusic.instance, "Sounds/Music/Boss8");
                             Priority = SceneEffectPriority.BossMedium;
